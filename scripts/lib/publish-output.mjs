@@ -77,7 +77,7 @@ function referencedAssets(pages, content) {
 
 // Prepare every document and read every asset before touching the previous output.
 // This protects against conversion/missing-file failures, not OS-level write failures.
-export function publishOutput({ content, documents, selected = false, retireLegacy = false, dryRun = false }) {
+export function planPublishOutput({ content, documents, selected = false, retireLegacy = false }) {
   const existing = readPages(content)
   const planned = documents.map((item) => {
     const slug = safeRelativePath(item.path)
@@ -140,6 +140,17 @@ export function publishOutput({ content, documents, selected = false, retireLega
   const staleAssets = [...namespaces]
     .flatMap((id) => filesIn(join(content, "assets", safeRelativePath(id))))
     .filter((file) => !used.has(file))
+
+  return { planned, removed, assets, staleAssets, finalPages }
+}
+
+export function publishOutput({ content, documents, selected = false, retireLegacy = false, dryRun = false }) {
+  const { planned, removed, assets, staleAssets } = planPublishOutput({
+    content,
+    documents,
+    selected,
+    retireLegacy,
+  })
 
   for (const page of planned)
     console.log(`${dryRun ? "[dry-run] " : ""}${page.doc.hpath} -> /${page.path}`)

@@ -16,6 +16,7 @@ function fixture(t) {
   const site = join(dir, "site"), workspace = join(dir, "workspace"), root = join(dir, "previews"), stage = join(root, "batch-test")
   for (const folder of [join(site, "scripts"), join(site, "content"), join(workspace, "data"), join(stage, "content"), join(stage, "public")]) mkdirSync(folder, { recursive: true })
   cpSync(join(repo, "scripts/publish-desktop.mjs"), join(site, "scripts/publish-desktop.mjs"))
+  cpSync(join(repo, "scripts/lib"), join(site, "scripts/lib"), { recursive: true })
   symlinkSync(join(repo, "node_modules"), join(site, "node_modules"), process.platform === "win32" ? "junction" : "dir")
   const mock = join(dir, "mock.mjs")
   writeFileSync(mock, `import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';const real=cp.execFileSync;cp.execFileSync=(command,args,options)=>{if(command==='git')return real(command,args,options);if(command!=='siyuan')throw Error('Unexpected operation');if(args[0]==='workspace')return JSON.stringify({path:${JSON.stringify(workspace)}});if(args[0]==='sql')return process.env.TEST_PUBLIC||'[{"id":"public-doc"}]';if(args[0]==='attr'&&args[1]==='batch-get'){if(process.env.TEST_NATIVE_ATTRS)return process.env.TEST_NATIVE_ATTRS;const ids=(args[args.indexOf('--ids')+1]||'').split(',').filter(Boolean);return JSON.stringify(Object.fromEntries(ids.map(id=>[id,{'custom-publish':'true'}])))}throw Error('Unexpected operation')};syncBuiltinESMExports()`)
@@ -25,9 +26,15 @@ function fixture(t) {
   const data = { repo: resolve(site), workspace: resolve(workspace), mode: "prepare", published: ["public-doc"], pages: [{id:"public-doc",title:"new",path:"new"}], before: { "old.md": digest("old") }, after: { "new.md": digest("new") }, changes: [{file:"new.md",action:"add"},{file:"old.md",action:"remove"}] }
   const save = () => writeFileSync(join(stage, "batch.json"), JSON.stringify(data))
   save()
-  const args = mode => ["--import", pathToFileURL(mock).href, join(site,"scripts/publish-desktop.mjs"),"--mode",mode,"--workspace",workspace,"--root",root,"--stage",stage]
-  const run = (mode, env = {}) => execFileSync(process.execPath, args(mode), { encoding:"utf8",env:{...process.env,...env},stdio:"pipe" })
-  return { site, stage, data, save, args, run }
+  const args = (mode, extra = []) => ["--import", pathToFileURL(mock).href, join(site,"scripts/publish-desktop.mjs"),"--mode",mode,"--workspace",workspace,"--root",root,"--stage",stage,...extra]
+  const run = (mode, env = {}, { extra = [], input } = {}) => execFileSync(process.execPath, args(mode, extra), { encoding:"utf8",env:{...process.env,...env},input,stdio:"pipe" })
+  const runJson = (mode, env = {}, opts = {}) => {
+    const out = run(mode, env, opts)
+    const line = out.split(/\r?\n/).find(l => l.startsWith("SWORLD_RESULT "))
+    assert.ok(line, `Expected SWORLD_RESULT in output: ${out}`)
+    return JSON.parse(line.slice(14))
+  }
+  return { site, workspace, root, stage, data, save, args, run, runJson }
 }
 
 test("only reviewed public batches can replace website files", t => {
@@ -58,7 +65,7 @@ test("publishing commits only website content and pushes it to main", t => {
   git("init", "-b", "main"); writeFileSync(join(f.site, ".gitignore"), "node_modules\n")
   writeFileSync(join(f.site, "notes.txt"), "draft")
   git("add", "."); git("commit", "-m", "init"); git("remote", "add", "origin", remote); git("push", "origin", "main")
-  assert.throws(() => f.run("publish"), /没有需要发布的变更/)
+  assert.throws(() => f.run("publish"), /已同步|没有需要发布的变更/)
   writeFileSync(join(f.site, "content/old.md"), "updated")
   writeFileSync(join(f.site, "notes.txt"), "still a draft")
   assert.match(f.run("publish"), /"published":true/)
@@ -127,13 +134,21 @@ test("preview opens the article automatically but checking exports does not open
   })
   const plugin = new module.exports()
   plugin.pending=new Map();plugin.selected=new Set(["current"]);plugin.documents=[{published:true}]
-  plugin.stopChild=()=>{};plugin.renderBatch=()=>{};plugin.status=()=>{};plugin.notice=()=>{}
-  plugin.launch=mode=>({child:{},promise:Promise.resolve(mode==="serve"?{url:"http://127.0.0.1:1234"}:
-    {mode,stage:"batch",published:["current"],pages:[{id:"current",path:"2026/测试文章"}],changes:[]})})
+  plugin.stopChild=()=>{};plugin.renderBatch=()=>{};plugin.renderPublishStatus=()=>{};plugin.status=()=>{};plugin.notice=()=>{}
+  plugin.collectSiyuanSnapshot=async()=>({workspace:"ws",docs:[],attrs:{},kramdowns:{},roots:{},backlinks:{}})
+  plugin.refreshPublishStatus=async()=>null
+  let serveCount = 0
+  plugin.launch=mode=>{
+    if(mode==="serve") serveCount++
+    return {child:{},promise:Promise.resolve(mode==="serve"?{url:"http://127.0.0.1:1234"}:
+      {mode,stage:"batch",published:["current"],pages:[{id:"current",path:"2026/测试文章"}],changes:[]})}
+  }
   await plugin.prepare("preview")
   assert.deepEqual(opened,["http://127.0.0.1:1234/2026/"+encodeURIComponent("测试文章")])
+  assert.equal(serveCount,1)
   await plugin.prepare("prepare")
   assert.equal(opened.length,1)
+  assert.equal(serveCount,1)
   assert.equal(flushes.length,2)
 })
 
@@ -232,6 +247,10 @@ test("plugin serializes property writes and flushes SiYuan before prepare and ap
   plugin.syncPropsEnabled = () => {}
   plugin.stopChild = () => {}
   plugin.renderBatch = () => {}
+  plugin.renderPublishStatus = () => {}
+  plugin.refreshPublishStatus = async () => null
+  plugin.collectSiyuanSnapshot = async () => ({ workspace: "ws", docs: [], attrs: {}, kramdowns: {}, roots: {}, backlinks: {} })
+  plugin.readCurrentPublishedIds = async () => ["doc-1"]
   plugin.status = () => {}
   plugin.notice = () => {}
   plugin.ask = async () => true
@@ -288,7 +307,7 @@ test("plugin serializes property writes and flushes SiYuan before prepare and ap
   await plugin.apply()
   assert.deepEqual(
     events.slice(launchIdx + 1).filter(([kind]) => kind === "flush" || kind === "launch"),
-    [["launch", "serve"], ["flush"], ["launch", "apply"]],
+    [["flush"], ["launch", "apply"]],
   )
 })
 
@@ -322,6 +341,9 @@ test("plugin blocks export on failed writes, failed flush, or stale CLI public l
   plugin.propField = name => fields[name]
   plugin.stopChild = () => {}
   plugin.renderBatch = () => {}
+  plugin.renderPublishStatus = () => {}
+  plugin.refreshPublishStatus = async () => null
+  plugin.collectSiyuanSnapshot = async () => ({ workspace: "ws", docs: [], attrs: {}, kramdowns: {}, roots: {}, backlinks: {} })
   plugin.renderDocuments = () => {}
   plugin.refreshDocuments = async () => {}
   plugin.status = () => {}
@@ -365,4 +387,189 @@ test("plugin blocks export on failed writes, failed flush, or stale CLI public l
   await plugin.prepare("prepare")
   assert.equal(plugin.batch.stage, "batch-2")
   assert.equal(plugin.expectedPublic.size, 0)
+})
+
+test("diff-stage prepare via stdin writes only changed files and apply enforces baseline and manifest checks", t => {
+  const f = fixture(t)
+  writeFileSync(join(f.site, "content/keep.md"), "---\ntitle: \"Keep\"\nsource: \"manual\"\n---\n\nkeep\n")
+  rmSync(join(f.site, "content/old.md"))
+  const snapshot = {
+    workspace: f.workspace,
+    docs: [{ id: "20261205170000-abc1234", title: "新游戏 Demo", hpath: "/已产出/新游戏 Demo", created: "20261205170000", updated: "20261205170000" }],
+    attrs: { "20261205170000-abc1234": { "custom-publish": "true", "custom-type": "游戏", "custom-status": "Demo", "custom-date": "2026-12-05T17:00:00+08:00" } },
+    kramdowns: { "20261205170000-abc1234": "测试正文" },
+    roots: {},
+    backlinks: {},
+  }
+  const prep = f.runJson("prepare", {}, { extra: ["--stdin"], input: JSON.stringify(snapshot) })
+  assert.equal(prep.mode, "prepare")
+  assert.equal(prep.changes.length, 1)
+  assert.equal(prep.changes[0].action, "add")
+  assert.ok(prep.manifestHash)
+
+  // Tampering with manifest hash or repo content blocks apply.
+  assert.throws(
+    () => f.run("apply", {}, { extra: ["--stage", prep.stage, "--manifest-hash", "0000000000000000", "--stdin"], input: JSON.stringify({ published: prep.published }) }),
+    /批次清单校验失败/,
+  )
+  writeFileSync(join(f.site, "content/keep.md"), "modified")
+  assert.throws(
+    () => f.run("apply", {}, { extra: ["--stage", prep.stage, "--manifest-hash", prep.manifestHash, "--stdin"], input: JSON.stringify({ published: prep.published }) }),
+    /网站内容已变化/,
+  )
+  writeFileSync(join(f.site, "content/keep.md"), "---\ntitle: \"Keep\"\nsource: \"manual\"\n---\n\nkeep\n")
+
+  const applied = f.runJson("apply", {}, { extra: ["--stage", prep.stage, "--manifest-hash", prep.manifestHash, "--stdin"], input: JSON.stringify({ published: prep.published }) })
+  assert.equal(applied.applied, true)
+  assert.equal(applied.count, 1)
+  assert.match(readFileSync(join(f.site, "content", prep.changes[0].file), "utf8"), /新游戏 Demo/)
+
+  // Second prepare with identical snapshot produces zero diff.
+  const second = f.runJson("prepare", {}, { extra: ["--stdin"], input: JSON.stringify(snapshot) })
+  assert.equal(second.changes.length, 0)
+})
+
+test("git publish status recovers pending commits, blocks unsafe commits, and checks revocation and fingerprint", t => {
+  const f = fixture(t)
+  const remote = join(f.stage, "..", "..", "remote-safe.git")
+  const git = (...args) => execFileSync("git", ["-C", f.site, ...args], { encoding: "utf8", stdio: "pipe" }).trim()
+  execFileSync("git", ["init", "--bare", "-b", "main", remote], { stdio: "pipe" })
+  git("init", "-b", "main")
+  git("config", "user.email", "test@example.com")
+  git("config", "user.name", "Test User")
+  writeFileSync(join(f.site, ".gitignore"), "node_modules\n")
+  writeFileSync(join(f.site, "code.txt"), "v1")
+  git("add", "."); git("commit", "-m", "init"); git("remote", "add", "origin", remote); git("push", "origin", "main")
+
+  // Clean repo
+  const clean = f.runJson("status")
+  assert.equal(clean.state, "clean")
+  assert.equal(clean.canPublish, false)
+
+  // Add one SiYuan page and one manual page
+  writeFileSync(join(f.site, "content/demo.md"), "---\ntitle: \"新 Demo\"\nsource: \"siyuan\"\nsiyuan-id: \"doc-demo\"\n---\n\nhi\n")
+  writeFileSync(join(f.site, "content/games.md"), "---\ntitle: \"游戏\"\n---\n\nlist\n")
+  const ready = f.runJson("status")
+  assert.equal(ready.state, "ready")
+  assert.equal(ready.canPublish, true)
+  assert.equal(ready.worktree.pages.length, 2)
+  assert.equal(ready.worktree.pages.find(p => p.file === "demo.md").source, "siyuan")
+  assert.equal(ready.worktree.pages.find(p => p.file === "games.md").source, "manual")
+
+  // Revoked permission blocks publish
+  assert.throws(
+    () => f.run("publish", {}, { extra: ["--fingerprint", ready.fingerprint, "--stdin"], input: JSON.stringify({ allowedSiyuanIds: [] }) }),
+    /已取消公开许可/,
+  )
+
+  // Stale fingerprint blocks publish
+  assert.throws(
+    () => f.run("publish", {}, { extra: ["--fingerprint", "deadbeef", "--stdin"], input: JSON.stringify({ allowedSiyuanIds: ["doc-demo"] }) }),
+    /在确认后已发生变化/,
+  )
+
+  // Simulate commit succeeded but push failed: commit content locally without pushing.
+  git("add", "-A", "--", "content")
+  git("commit", "-m", "content: publish from siyuan", "--", "content")
+  const pendingPush = f.runJson("status")
+  assert.equal(pendingPush.state, "push-pending")
+  assert.equal(pendingPush.canPublish, true)
+  assert.equal(pendingPush.ahead.count, 1)
+
+  const headBefore = git("rev-parse", "HEAD")
+  const retry = f.runJson("publish", {}, { extra: ["--fingerprint", pendingPush.fingerprint, "--stdin"], input: JSON.stringify({ allowedSiyuanIds: ["doc-demo"] }) })
+  assert.equal(retry.published, true)
+  assert.equal(retry.committed, false)
+  assert.equal(git("rev-parse", "HEAD"), headBefore)
+  assert.equal(execFileSync("git", ["-C", remote, "rev-parse", "main"], { encoding: "utf8" }).trim(), headBefore)
+
+  // Unsafe ahead history: modify non-content file and even revert it in a second commit -> still blocked!
+  writeFileSync(join(f.site, "code.txt"), "v2")
+  git("add", "code.txt"); git("commit", "-m", "chore: touch code")
+  writeFileSync(join(f.site, "code.txt"), "v1")
+  git("add", "code.txt"); git("commit", "-m", "chore: revert code")
+  writeFileSync(join(f.site, "content/demo.md"), "---\ntitle: \"新 Demo 2\"\nsource: \"siyuan\"\nsiyuan-id: \"doc-demo\"\n---\n\nhi2\n")
+  const blocked = f.runJson("status")
+  assert.equal(blocked.state, "blocked")
+  assert.equal(blocked.canPublish, false)
+  assert.throws(() => f.run("publish"), /非 content\/ 文件/)
+})
+
+test("plugin decouples publish button from batch memory and handles concurrent export/publish states", async () => {
+  const asks = [], launches = []
+  const module = { exports: {} }
+  runInNewContext(readFileSync(join(repo, "siyuan-plugin/index.cjs"), "utf8"), {
+    module,
+    require: () => ({
+      Plugin: class {},
+      fetchPost: (url, _data, done) => {
+        if (url === "/api/sqlite/flushTransaction") done({ code: 0, data: null })
+        else throw Error("Unexpected API: " + url)
+      },
+    }),
+  })
+  const plugin = new module.exports()
+  plugin.settings = { repo: "/repo", node: "node", root: "/tmp" }
+  plugin.documents = [{ id: "doc-1", published: true }]
+  plugin.pending = new Map()
+  plugin.selected = new Set()
+  const buttons = ["prepare", "preview", "apply", "publish"].map(action => ({ dataset: { action }, classList: { toggle() {} } }))
+  plugin.dialog = { element: { querySelectorAll: s => s.startsWith("button") ? buttons : [], querySelector: () => null } }
+  plugin.renderPublishStatus = () => { plugin.refreshButtons() }
+  plugin.renderBatch = () => { plugin.refreshButtons() }
+  plugin.status = () => {}
+  plugin.notice = () => {}
+  plugin.readCurrentPublishedIds = async () => ["doc-1"]
+
+  const readyStatus = {
+    state: "ready",
+    canPublish: true,
+    fingerprint: "fp-1",
+    worktree: {
+      pages: [
+        { file: "2026/demo.md", title: "Demo", action: "add", source: "siyuan", siyuanId: "doc-1" },
+        { file: "games.md", title: "游戏", action: "update", source: "manual" },
+      ],
+      resourceCount: 2,
+      files: [{ file: "content/2026/demo.md", action: "add" }],
+    },
+    ahead: { count: 0, commits: [] },
+  }
+  const cleanStatus = { state: "clean", canPublish: false, fingerprint: "fp-2", worktree: { pages: [], resourceCount: 0, files: [] }, ahead: { count: 0, commits: [] } }
+
+  // 1. Freshly opened panel with no batch, but Git has pending content -> publish enabled, apply disabled.
+  plugin.batch = null
+  plugin.publishStatus = readyStatus
+  plugin.refreshButtons()
+  assert.equal(buttons[2].disabled, true)
+  assert.equal(buttons[3].disabled, false)
+
+  // 2. Prepare found unexported changes AND local Git also has pending content -> both apply and publish enabled.
+  plugin.batch = { mode: "prepare", pages: [{ id: "doc-1" }], changes: [{ file: "2026/new.md", action: "add" }] }
+  plugin.refreshButtons()
+  assert.equal(buttons[2].disabled, false)
+  assert.equal(buttons[3].disabled, false)
+
+  // 3. Publish confirmation warns about manual pages and unexported changes, then publishes cleanly.
+  plugin.ask = async msg => { asks.push(msg); return true }
+  plugin.launch = (mode, extra, opts) => {
+    launches.push({ mode, extra, opts })
+    return {
+      child: {},
+      promise: Promise.resolve(mode === "status" ? readyStatus : { published: true, commit: "abc1234", status: cleanStatus }),
+    }
+  }
+  await plugin.publish()
+  assert.match(asks[0], /仓库维护页面/)
+  assert.match(asks[0], /未导出改动/)
+  assert.equal(launches.some(item => item.mode === "publish" && item.extra.includes("fp-1")), true)
+  assert.equal(plugin.publishStatus.state, "clean")
+  assert.equal(buttons[3].disabled, true)
+
+  // 4. Failed status refresh clears previous publish eligibility instead of leaving stale canPublish=true.
+  plugin.publishStatus = readyStatus
+  plugin.launch = () => ({ child: {}, promise: Promise.reject(new Error("git failed")) })
+  await plugin.refreshPublishStatus()
+  assert.equal(plugin.publishStatus, null)
+  assert.equal(buttons[3].disabled, true)
 })
