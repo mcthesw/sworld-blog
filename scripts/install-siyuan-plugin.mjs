@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs"
 import { parseArgs } from "node:util"
 
-const {values} = parseArgs({options:{url:{type:"string"}}})
+const {values} = parseArgs({options:{url:{type:"string"},reload:{type:"boolean",default:false}}})
 const base = new URL(values.url || "http://127.0.0.1:6806")
 if (base.protocol !== "http:" || !["127.0.0.1","localhost"].includes(base.hostname)) throw new Error("仅支持本机思源内核")
 async function api(path, body) {
@@ -22,4 +22,17 @@ for (const [source,target] of [["index.cjs","index.js"],["index.css","index.css"
   if (result.code !== 0) throw new Error(`安装 ${target} 失败：${result.msg}`)
   console.log("已安装 "+folder+"/"+target)
 }
-console.log("请在思源 设置 → 集市 → 已下载 → 插件 中启用「网站导出」。安装不会更改文章公开状态。")
+if (values.reload) {
+  const loaded = await (await api("/api/petal/loadPetals",JSON.stringify({frontend:"desktop"}))).json()
+  if (loaded.code !== 0) throw new Error(`查询已安装插件失败：${loaded.msg}`)
+  const current = (loaded.data ?? []).find((item) => item.name === manifest.name)
+  if (current?.enabled) {
+    const reloaded = await (await api("/api/petal/setPetalEnabled",JSON.stringify({packageName:manifest.name,enabled:true}))).json()
+    if (reloaded.code !== 0) throw new Error(`重载插件失败：${reloaded.msg}`)
+    console.log(`已触发思源重载插件「${manifest.displayName["zh-CN"] || manifest.name}」（v${manifest.version}）`)
+  } else {
+    console.log("插件当前未启用，未自动启用；请在思源 设置 → 集市 → 已下载 → 插件 中手动启用「网站导出」。")
+  }
+} else {
+  console.log("请在思源 设置 → 集市 → 已下载 → 插件 中启用「网站导出」，或附加 --reload 重载已启用的插件。安装不会更改文章公开状态。")
+}

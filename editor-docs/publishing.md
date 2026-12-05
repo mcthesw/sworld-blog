@@ -4,7 +4,7 @@
 
 插件源文件在 `siyuan-plugin/`，调用 `scripts/publish-desktop.mjs`，复用同一套思源转换逻辑。支持 Windows 桌面版思源 3.8.9+，不支持浏览器、手机或远程内核。需要 Node、已安装依赖的本站仓库及可用的 `siyuan` CLI。
 
-在仓库执行 `node scripts/install-siyuan-plugin.mjs`，通过本机思源内核安装到 `/data/plugins/sworld-publisher/`；非默认内核端口使用 `--url http://127.0.0.1:<端口>`。安装不更改文章公开状态。在思源「设置 → 集市 → 已下载 → 插件」启用「网站导出」，点击顶栏上传图标进入。
+在仓库执行 `node scripts/install-siyuan-plugin.mjs`，通过本机思源内核安装到 `/data/plugins/sworld-publisher/`；非默认内核端口使用 `--url http://127.0.0.1:<端口>`，附加 `--reload` 可触发已启用插件热重载。安装不更改文章公开状态。在思源「设置 → 集市 → 已下载 → 插件」启用「网站导出」，点击顶栏上传图标进入。
 
 1. **本地连接设置**：填写仓库目录、Node 可执行文件和隔离预览目录。预览目录必须与仓库、思源工作区相互独立，默认 `D:/Coding/temp/sworld-publisher`。工作区取自当前思源窗口，并与 CLI 校验，不默用其他工作区。
 2. **当前文章**：打开面板时通过 `getActiveEditor()` 捕获当前根文档。公开开关立即保存 `custom-publish`，关闭时确认撤回；不会导出或上线。首次允许公开的新笔记记录 `custom-date`，已有日期不变。没有当前文章或位于禁止导出的 daily note 时禁用开关和当前预览。

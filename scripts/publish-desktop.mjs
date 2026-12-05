@@ -23,6 +23,17 @@ const result = (data) => console.log("SWORLD_RESULT " + JSON.stringify(data))
 function cli(...args) {
   return execFileSync("siyuan", [...args, "--workspace", workspace, "-f", "json", "-v", "off"], { encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024 })
 }
+function readPublishedIds() {
+  const ids = JSON.parse(
+    cli("sql", "select b.id from blocks b where b.type = 'd' and b.id in (select block_id from attributes where name = 'custom-publish' and value = 'true')", "--limit", "10000"),
+  ).map((doc) => doc.id)
+  if (!ids.length) return []
+  const nativeAttrs = {}
+  for (let i = 0; i < ids.length; i += 200) {
+    Object.assign(nativeAttrs, JSON.parse(cli("attr", "batch-get", "--ids", ids.slice(i, i + 200).join(","))))
+  }
+  return ids.filter((id) => nativeAttrs[id]?.["custom-publish"] === "true")
+}
 function run(script, args, cwd) {
   const child = spawnSync(process.execPath, [join(repo, script), ...args], { cwd, env, encoding: "utf8", windowsHide: true, maxBuffer: 64 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] })
   if (child.stdout) process.stdout.write(child.stdout)
@@ -70,7 +81,7 @@ if (["preview", "prepare"].includes(values.mode)) {
   if (values.mode === "preview" && !ids.length) throw new Error("请先选择要预览的文档")
   const actualWorkspace = resolve(JSON.parse(cli("workspace", "info")).path)
   if (actualWorkspace.toLowerCase() !== workspace.toLowerCase()) throw new Error("CLI 与思源窗口的工作区不一致")
-  const published = JSON.parse(cli("sql", "select b.id from blocks b where b.type = 'd' and b.id in (select block_id from attributes where name = 'custom-publish' and value = 'true')", "--limit", "10000")).map((doc) => doc.id)
+  const published = readPublishedIds()
   if (values.mode === "prepare" && !published.length) throw new Error("尚未设置允许公开的文章，请先保存公开设置；未公开文章可单独预览")
   const selected = [...new Set([...published, ...ids])]
   const before = inventory(join(repo, "content"))
@@ -91,7 +102,7 @@ if (["preview", "prepare"].includes(values.mode)) {
     })
     const data = { repo, workspace, mode: values.mode, published, before, after, changes: diff, pages }
     writeFileSync(join(stage, "batch.json"), JSON.stringify(data, null, 2))
-    result({ stage, mode: values.mode, changes: diff, pages })
+    result({ stage, mode: values.mode, published, changes: diff, pages })
   } catch (error) {
     rmSync(stage, { recursive: true, force: true })
     if (error.stderr) process.stderr.write(error.stderr)
@@ -100,7 +111,7 @@ if (["preview", "prepare"].includes(values.mode)) {
 } else if (values.mode === "apply") {
   const { stage, data } = stageData()
   if (data.mode !== "prepare") throw new Error("未公开文章的预览不能写入网站目录；请先检查公开列表")
-  const published = JSON.parse(cli("sql", "select b.id from blocks b where b.type = 'd' and b.id in (select block_id from attributes where name = 'custom-publish' and value = 'true')", "--limit", "10000")).map((doc) => doc.id)
+  const published = readPublishedIds()
   if (!published.length || !data.pages?.length) throw new Error("公开列表或快照为空，不能导出空站点；请设置公开文章后重新检查")
   if (JSON.stringify(published.sort()) !== JSON.stringify(data.published.sort())) throw new Error("公开列表已变化，请重新检查")
   if (!same(data.before, inventory(join(repo, "content")))) throw new Error("网站内容已变化，请重新检查后再导出")

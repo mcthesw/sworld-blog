@@ -18,7 +18,7 @@ function fixture(t) {
   cpSync(join(repo, "scripts/publish-desktop.mjs"), join(site, "scripts/publish-desktop.mjs"))
   symlinkSync(join(repo, "node_modules"), join(site, "node_modules"), process.platform === "win32" ? "junction" : "dir")
   const mock = join(dir, "mock.mjs")
-  writeFileSync(mock, `import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';const real=cp.execFileSync;cp.execFileSync=(command,args,options)=>{if(command==='git')return real(command,args,options);if(command!=='siyuan')throw Error('Unexpected operation');if(args[0]==='workspace')return JSON.stringify({path:${JSON.stringify(workspace)}});if(args[0]!=='sql')throw Error('Unexpected operation');return process.env.TEST_PUBLIC||'[{"id":"public-doc"}]'};syncBuiltinESMExports()`)
+  writeFileSync(mock, `import cp from 'node:child_process';import {syncBuiltinESMExports} from 'node:module';const real=cp.execFileSync;cp.execFileSync=(command,args,options)=>{if(command==='git')return real(command,args,options);if(command!=='siyuan')throw Error('Unexpected operation');if(args[0]==='workspace')return JSON.stringify({path:${JSON.stringify(workspace)}});if(args[0]==='sql')return process.env.TEST_PUBLIC||'[{"id":"public-doc"}]';if(args[0]==='attr'&&args[1]==='batch-get'){if(process.env.TEST_NATIVE_ATTRS)return process.env.TEST_NATIVE_ATTRS;const ids=(args[args.indexOf('--ids')+1]||'').split(',').filter(Boolean);return JSON.stringify(Object.fromEntries(ids.map(id=>[id,{'custom-publish':'true'}])))}throw Error('Unexpected operation')};syncBuiltinESMExports()`)
   writeFileSync(join(site, "content/old.md"), "old")
   writeFileSync(join(stage, "content/new.md"), "new")
   writeFileSync(join(stage, "public/index.html"), "preview")
@@ -117,20 +117,24 @@ test("plugin saves permissions only after confirmation and preserves old dates",
 })
 
 test("preview opens the article automatically but checking exports does not open a browser", async () => {
-  const module = {exports:{}}, opened = []
+  const module = {exports:{}}, opened = [], flushes = []
   runInNewContext(readFileSync(join(repo,"siyuan-plugin/index.cjs"),"utf8"), {
-    module, require: () => ({Plugin:class {}}),
+    module, require: () => ({Plugin:class {},fetchPost:(url,_data,done)=>{
+      if(url === "/api/sqlite/flushTransaction"){flushes.push(url);done({code:0,data:null})}
+      else throw Error("Unexpected API: "+url)
+    }}),
     window:{require:name=>{assert.equal(name,"electron");return {shell:{openExternal:async url=>opened.push(url)}}}},
   })
   const plugin = new module.exports()
   plugin.pending=new Map();plugin.selected=new Set(["current"]);plugin.documents=[{published:true}]
   plugin.stopChild=()=>{};plugin.renderBatch=()=>{};plugin.status=()=>{};plugin.notice=()=>{}
   plugin.launch=mode=>({child:{},promise:Promise.resolve(mode==="serve"?{url:"http://127.0.0.1:1234"}:
-    {mode,stage:"batch",pages:[{id:"current",path:"2026/测试文章"}],changes:[]})})
+    {mode,stage:"batch",published:["current"],pages:[{id:"current",path:"2026/测试文章"}],changes:[]})})
   await plugin.prepare("preview")
   assert.deepEqual(opened,["http://127.0.0.1:1234/2026/"+encodeURIComponent("测试文章")])
   await plugin.prepare("prepare")
   assert.equal(opened.length,1)
+  assert.equal(flushes.length,2)
 })
 
 test("current article permission saves immediately and withdrawal can be cancelled", async () => {
@@ -177,4 +181,188 @@ test("public updates need no preview selection, while empty checks and exports s
   plugin.refreshButtons()
   assert.equal(buttons[0].disabled,false)
   assert.equal(buttons[1].disabled,true)
+})
+
+test("apply rejects stale snapshots when native custom-publish has been revoked", t => {
+  const f = fixture(t)
+  assert.throws(
+    () => f.run("apply", { TEST_NATIVE_ATTRS: JSON.stringify({ "public-doc": { "custom-publish": "false" } }) }),
+    /不能导出空站点/,
+  )
+  assert.equal(readFileSync(join(f.site, "content/old.md"), "utf8"), "old")
+})
+
+test("plugin serializes property writes and flushes SiYuan before prepare and apply", async () => {
+  const events = [], pendingResolvers = []
+  const module = { exports: {} }
+  runInNewContext(readFileSync(join(repo, "siyuan-plugin/index.cjs"), "utf8"), {
+    module,
+    require: () => ({
+      Plugin: class {},
+      fetchPost: (url, data, done) => {
+        if (url === "/api/attr/setBlockAttrs") {
+          events.push(["write:start", data.attrs])
+          pendingResolvers.push(() => {
+            events.push(["write:end", data.attrs])
+            done({ code: 0 })
+          })
+        } else if (url === "/api/sqlite/flushTransaction") {
+          events.push(["flush"])
+          done({ code: 0, data: null })
+        } else {
+          throw Error("Unexpected API: " + url)
+        }
+      },
+    }),
+  })
+  const plugin = new module.exports()
+  const fields = {
+    type: { value: "游戏", disabled: false },
+    status: { value: "Demo", disabled: false },
+    score: { value: "3", disabled: false },
+    description: { value: "", disabled: false },
+    featured: { checked: false, disabled: false },
+    backlinks: { checked: false, disabled: false },
+  }
+  plugin.currentId = "doc-1"
+  plugin.documents = [{ id: "doc-1", published: true }]
+  plugin.pending = new Map()
+  plugin.selected = new Set(["doc-1"])
+  plugin.propField = name => fields[name]
+  plugin.syncPropsEnabled = () => {}
+  plugin.stopChild = () => {}
+  plugin.renderBatch = () => {}
+  plugin.status = () => {}
+  plugin.notice = () => {}
+  plugin.ask = async () => true
+  let launched = []
+  plugin.launch = mode => {
+    launched.push(mode)
+    events.push(["launch", mode])
+    return {
+      child: {},
+      promise: Promise.resolve(
+        mode === "serve"
+          ? { url: "http://127.0.0.1:4321" }
+          : mode === "apply"
+            ? { applied: true, count: 1 }
+            : { mode, stage: "batch-1", published: ["doc-1"], pages: [{ id: "doc-1", path: "2026/demo" }], changes: [{ file: "2026/demo.md", action: "add" }] },
+      ),
+    }
+  }
+
+  // Trigger consecutive edits and an immediate prepare before writes resolve.
+  const w1 = plugin.saveProp("type")
+  const w2 = plugin.saveProp("status")
+  fields.score.value = "4"
+  const w3 = plugin.saveProp("score")
+  const prep = plugin.prepare("prepare")
+
+  // Only the first write should be in flight; CLI must not launch yet.
+  await Promise.resolve()
+  assert.equal(pendingResolvers.length, 1)
+  assert.deepEqual(launched, [])
+
+  pendingResolvers.shift()()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(pendingResolvers.length, 1)
+  assert.deepEqual(launched, [])
+
+  pendingResolvers.shift()()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(pendingResolvers.length, 1)
+  assert.deepEqual(launched, [])
+
+  pendingResolvers.shift()()
+  await Promise.all([w1, w2, w3, prep])
+
+  const flushIdx = events.findIndex(([kind]) => kind === "flush")
+  const launchIdx = events.findIndex(([kind, mode]) => kind === "launch" && mode === "prepare")
+  const lastWriteEnd = events.map(([kind]) => kind).lastIndexOf("write:end")
+  assert.ok(lastWriteEnd < flushIdx && flushIdx < launchIdx)
+  assert.deepEqual(
+    events.filter(([kind]) => kind === "write:start").map(([, attrs]) => ({ ...attrs })),
+    [{ "custom-type": "游戏" }, { "custom-status": "Demo" }, { "custom-score": "4" }],
+  )
+
+  await plugin.apply()
+  assert.deepEqual(
+    events.slice(launchIdx + 1).filter(([kind]) => kind === "flush" || kind === "launch"),
+    [["launch", "serve"], ["flush"], ["launch", "apply"]],
+  )
+})
+
+test("plugin blocks export on failed writes, failed flush, or stale CLI public list", async () => {
+  let failWrite = true, failFlush = false
+  const module = { exports: {} }
+  runInNewContext(readFileSync(join(repo, "siyuan-plugin/index.cjs"), "utf8"), {
+    module,
+    require: () => ({
+      Plugin: class {},
+      fetchPost: (url, data, done) => {
+        if (url === "/api/attr/getBlockAttrs") done({ code: 0, data: {} })
+        else if (url === "/api/attr/setBlockAttrs") {
+          if (failWrite) done({ code: -1, msg: "write failed" })
+          else done({ code: 0 })
+        } else if (url === "/api/sqlite/flushTransaction") {
+          if (failFlush) done({ code: -1, msg: "flush failed" })
+          else done({ code: 0, data: null })
+        } else {
+          throw Error("Unexpected API: " + url)
+        }
+      },
+    }),
+    Date,
+  })
+  const plugin = new module.exports()
+  const fields = { score: { value: "5", disabled: false } }
+  plugin.currentId = "doc-1"
+  plugin.documents = [{ id: "doc-1", published: true }]
+  plugin.pending = new Map()
+  plugin.propField = name => fields[name]
+  plugin.stopChild = () => {}
+  plugin.renderBatch = () => {}
+  plugin.renderDocuments = () => {}
+  plugin.refreshDocuments = async () => {}
+  plugin.status = () => {}
+  plugin.notice = () => {}
+  let launchCount = 0
+  let cliPublished = []
+  plugin.launch = mode => {
+    launchCount++
+    return {
+      child: {},
+      promise: Promise.resolve(
+        mode === "serve"
+          ? { url: "http://127.0.0.1:4321" }
+          : { mode, stage: "batch-2", published: cliPublished, pages: [{ id: "doc-1", path: "2026/demo" }], changes: [] },
+      ),
+    }
+  }
+
+  await assert.rejects(() => plugin.saveProp("score"), /write failed/)
+  await assert.rejects(() => plugin.prepare("prepare"), /存在未保存成功的文章属性/)
+  assert.equal(launchCount, 0)
+
+  // Retry succeeds and clears the failed write.
+  failWrite = false
+  await plugin.saveProp("score")
+
+  // Flush error also blocks export without launching CLI.
+  failFlush = true
+  await assert.rejects(() => plugin.prepare("prepare"), /flush failed/)
+  assert.equal(launchCount, 0)
+  failFlush = false
+
+  // Save public permission for doc-1, then simulate CLI still returning stale list without doc-1.
+  plugin.pending = new Map([["doc-1", true]])
+  await plugin.savePublic(false)
+  await assert.rejects(() => plugin.prepare("prepare"), /公开列表与刚刚保存的设置不一致/)
+  assert.equal(plugin.batch, null)
+
+  // Once CLI returns the updated list, prepare succeeds and clears expectedPublic.
+  cliPublished = ["doc-1"]
+  await plugin.prepare("prepare")
+  assert.equal(plugin.batch.stage, "batch-2")
+  assert.equal(plugin.expectedPublic.size, 0)
 })

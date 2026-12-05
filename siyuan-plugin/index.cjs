@@ -13,6 +13,9 @@ module.exports = class SworldPublisher extends Plugin {
     this.children = new Set()
     this.selected = new Set()
     this.pending = new Map()
+    this.writeChain = Promise.resolve()
+    this.failedWrites = new Map()
+    this.expectedPublic = new Map()
     this.documents = []
     this.log = ""
     this.settings = { ...defaults, ...await this.loadData("settings.json") }
@@ -51,6 +54,33 @@ module.exports = class SworldPublisher extends Plugin {
     try { await task() }
     catch (error) { this.status("错误：" + error.message); this.notice(error.message, true) }
     finally { this.busy = false; this.refreshButtons() }
+  }
+
+  enqueueWrite(key, task) {
+    this.writeChain ??= Promise.resolve()
+    this.failedWrites ??= new Map()
+    const run = async () => {
+      try {
+        const value = await task()
+        this.failedWrites.delete(key)
+        return value
+      } catch (error) {
+        this.failedWrites.set(key, error)
+        throw error
+      }
+    }
+    const next = this.writeChain.then(run, run)
+    this.writeChain = next.catch(() => {})
+    return next
+  }
+
+  async synchronizeSource({ ignoreWriteError = false } = {}) {
+    await (this.writeChain ?? Promise.resolve())
+    if (!ignoreWriteError && this.failedWrites?.size) {
+      const [first] = this.failedWrites.values()
+      throw new Error("存在未保存成功的文章属性，已取消读取：" + (first?.message || first))
+    }
+    await api("/api/sqlite/flushTransaction", {})
   }
 
   refreshButtons() {
@@ -147,18 +177,31 @@ module.exports = class SworldPublisher extends Plugin {
   }
 
   async saveProp(name) {
+    const id = this.currentId
+    if (!id) return
     const field = this.propField(name)
-    // 空字符串会让思源删除该属性。
+    // 同步快照本次编辑对应的属性，再进入串行写队列，避免连续修改乱序覆盖。
     const attrs = { ["custom-" + name]: switchNames.includes(name) ? (field.checked ? "true" : "") : field.value.trim() }
+    const cleared = []
     if (name === "type") {
-      const type = field.value.trim()
+      const type = attrs["custom-type"]
       for (const other of propNames) {
-        if (propTypes[other] && !propTypes[other].includes(type)) { attrs["custom-" + other] = ""; this.propField(other).value = "" }
+        if (propTypes[other] && !propTypes[other].includes(type)) {
+          attrs["custom-" + other] = ""
+          this.propField(other).value = ""
+          cleared.push(other)
+        }
       }
       this.syncPropsEnabled()
     }
-    await api("/api/attr/setBlockAttrs", { id: this.currentId, attrs })
-    if (name === "featured") { const doc = this.currentDocument(); if (doc) { doc.featured = field.checked; this.renderDocuments() } }
+    await this.enqueueWrite(`${id}:prop:${name}`, async () => {
+      await api("/api/attr/setBlockAttrs", { id, attrs })
+      for (const other of cleared) this.failedWrites?.delete(`${id}:prop:${other}`)
+    })
+    if (name === "featured") {
+      const doc = this.documents.find(item => item.id === id)
+      if (doc) { doc.featured = attrs["custom-featured"] === "true"; this.renderDocuments() }
+    }
     this.status(`已保存属性 ${name}；网站尚未更新`)
     this.notice("已保存文章属性")
   }
@@ -267,7 +310,7 @@ module.exports = class SworldPublisher extends Plugin {
         if (action === "settings") await this.saveSettings()
         if (action === "refresh") {
           if (this.pending.size && !await this.ask("丢弃尚未保存的公开设置并刷新？")) return
-          this.pending.clear(); await this.refreshDocuments()
+          this.pending.clear(); this.failedWrites?.clear(); this.expectedPublic?.clear(); await this.refreshDocuments()
         }
         if (action === "allow-visible") {
           for (const doc of this.visibleDocuments()) if (!doc.published) this.pending.set(doc.id, true)
@@ -298,6 +341,7 @@ module.exports = class SworldPublisher extends Plugin {
   }
 
   async refreshDocuments() {
+    await this.synchronizeSource({ ignoreWriteError: true })
     const rows = await api("/api/query/sql", { stmt: "select b.id, b.content as title, b.hpath, b.created, coalesce(a.value,'false') as published, coalesce(f.value,'') as featured from blocks b left join attributes a on a.block_id=b.id and a.name='custom-publish' left join attributes f on f.block_id=b.id and f.name='custom-featured' where b.type='d' order by b.updated desc limit 10000" })
     this.documents = rows.filter(doc => !/^\/daily note\//.test(doc.hpath)).map(doc => ({ ...doc, published: doc.published === "true", featured: doc.featured === "true" }))
     this.renderDocuments()
@@ -315,15 +359,22 @@ module.exports = class SworldPublisher extends Plugin {
       preview.addEventListener("change", () => { preview.checked ? this.selected.add(doc.id) : this.selected.delete(doc.id); this.refreshButtons() })
       const permission = document.createElement("input"); permission.type = "checkbox"; permission.checked = this.pending.get(doc.id) ?? doc.published; permission.setAttribute("aria-label", "允许公开 " + doc.title)
       permission.addEventListener("change", () => { permission.checked === doc.published ? this.pending.delete(doc.id) : this.pending.set(doc.id, permission.checked); this.refreshButtons() })
-      // 精选与公开开关不同，直接保存，便于随时轮换。
+      // 精选与公开开关不同，直接保存，便于随时轮换；入串行写队列确保导出前完成。
       const featured = document.createElement("input"); featured.type = "checkbox"; featured.checked = doc.featured; featured.setAttribute("aria-label", "精选 " + doc.title)
-      featured.addEventListener("change", async () => {
-        try {
-          await api("/api/attr/setBlockAttrs", { id: doc.id, attrs: { "custom-featured": featured.checked ? "true" : "" } })
-          doc.featured = featured.checked
-          if (doc.id === this.currentId) this.propField("featured").checked = featured.checked
-          this.status(`已${featured.checked ? "设为" : "取消"}精选：${doc.title}；网站尚未更新`)
-        } catch (error) { featured.checked = doc.featured; this.status("错误：" + error.message); this.notice(error.message, true) }
+      featured.addEventListener("change", () => {
+        const checked = featured.checked
+        const id = doc.id
+        this.enqueueWrite(`${id}:prop:featured`, async () => {
+          await api("/api/attr/setBlockAttrs", { id, attrs: { "custom-featured": checked ? "true" : "" } })
+        }).then(() => {
+          doc.featured = checked
+          if (id === this.currentId) this.propField("featured").checked = checked
+          this.status(`已${checked ? "设为" : "取消"}精选：${doc.title}；网站尚未更新`)
+        }).catch(error => {
+          featured.checked = doc.featured
+          this.status("错误：" + error.message)
+          this.notice(error.message, true)
+        })
       })
       const title = document.createElement("span"); title.textContent = doc.title; title.title = doc.hpath
       row.append(preview, permission, featured, title); list.append(row)
@@ -356,21 +407,24 @@ module.exports = class SworldPublisher extends Plugin {
 
   async savePublic(confirm = true) {
     if (confirm && !await this.ask(`保存 ${this.pending.size} 篇文章的公开设置？`)) return
+    this.expectedPublic ??= new Map()
     const saved = new Map()
     try {
       for (const [id, enabled] of [...this.pending]) {
-        const existing = await api("/api/attr/getBlockAttrs", { id })
-        const attrs = { "custom-publish": String(enabled) }
-        if (enabled && !existing["custom-date"]) attrs["custom-date"] = new Date().toISOString()
-        await api("/api/attr/setBlockAttrs", { id, attrs })
-        this.pending.delete(id); saved.set(id, enabled)
+        await this.enqueueWrite(`${id}:public`, async () => {
+          const existing = await api("/api/attr/getBlockAttrs", { id })
+          const attrs = { "custom-publish": String(enabled) }
+          if (enabled && !existing["custom-date"]) attrs["custom-date"] = new Date().toISOString()
+          await api("/api/attr/setBlockAttrs", { id, attrs })
+        })
+        this.pending.delete(id); saved.set(id, enabled); this.expectedPublic.set(id, enabled)
       }
     } finally {
       this.batch = null; this.renderBatch()
       this.status(`已保存 ${saved.size} 篇公开设置；网站尚未更新`)
       this.notice(`已保存 ${saved.size} 篇公开设置`)
       await this.refreshDocuments()
-      // 思源的 SQL 索引异步刷新，刚写入的属性可能还查不到，以本次写入结果为准。
+      // 思源的 SQL 索引若仍滞后，以本次写入结果为准避免界面回退。
       for (const doc of this.documents) if (saved.has(doc.id)) doc.published = saved.get(doc.id)
       this.renderDocuments()
     }
@@ -417,12 +471,23 @@ module.exports = class SworldPublisher extends Plugin {
   async prepare(mode) {
     if (this.pending.size) throw new Error("请先保存公开设置，或刷新以丢弃修改")
     if (mode === "prepare" && !this.documents.some(doc => doc.published)) throw new Error("尚未设置允许公开的文章，请打开当前文章的公开开关，或在文章管理中设置")
+    await this.synchronizeSource()
     this.stopChild(this.server); this.previewUrl = null; this.batch = null; this.renderBatch()
     this.log = ""; this.status(mode === "preview" ? "生成隔离预览，不修改网站目录……" : "检查公开列表并构建，尚未写入网站目录……")
     this.notice(mode === "preview" ? "正在生成本机预览…" : "正在检查全部公开文章…")
     const args = mode === "preview" ? [...this.selected].flatMap(id => ["--id", id]) : []
     const operation = this.launch(mode, args)
-    this.batch = await operation.promise
+    const batch = await operation.promise
+    if (mode === "prepare" && this.expectedPublic?.size && Array.isArray(batch.published)) {
+      const actual = new Set(batch.published)
+      for (const [id, expected] of this.expectedPublic) {
+        if (actual.has(id) !== expected) {
+          throw new Error("导出器读取到的公开列表与刚刚保存的设置不一致，请稍后重试检查")
+        }
+      }
+      this.expectedPublic.clear()
+    }
+    this.batch = batch
     const preview = this.launch("serve", ["--stage", this.batch.stage], true)
     this.server = preview.child
     this.previewUrl = (await preview.promise).url
@@ -470,6 +535,7 @@ module.exports = class SworldPublisher extends Plugin {
     if (!this.batch || this.batch.mode !== "prepare") throw new Error("请先检查公开列表")
     if (!this.batch.pages?.length) throw new Error("公开快照为空，不能导出空站点；请设置公开文章后重新检查")
     if (!await this.ask("确认导出这次检查的内容？\n清单中撤回的文章和资源将从本地网站移除")) return
+    await this.synchronizeSource()
     await this.launch("apply", ["--stage", this.batch.stage]).promise
     this.batch.mode = "applied"; this.renderBatch()
     this.status("本地导出完成；尚未提交、推送或部署；线上站点没有变化")
