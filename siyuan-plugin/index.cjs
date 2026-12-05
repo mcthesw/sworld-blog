@@ -3,10 +3,12 @@ const { Plugin, Dialog, fetchPost, getFrontend, getActiveEditor } = require("siy
 const api = (url, data) => new Promise((resolve, reject) => {
   fetchPost(url, data, (response) => response.code === 0 ? resolve(response.data) : reject(new Error(response.msg || url)))
 })
+const esc = s => String(s).replace(/'/g, "''")
 const propNames = ["description", "type", "status", "score", "featured", "backlinks"]
 const switchNames = ["featured", "backlinks"]
 const propTypes = { status: ["游戏", "项目"], score: ["游戏"] }
 const defaults = { repo: "", node: "node", root: "D:/Coding/temp/sworld-publisher" }
+const actionLabels = { add: "新增", update: "更新", remove: "撤回" }
 
 module.exports = class SworldPublisher extends Plugin {
   async onload() {
@@ -17,6 +19,9 @@ module.exports = class SworldPublisher extends Plugin {
     this.failedWrites = new Map()
     this.expectedPublic = new Map()
     this.documents = []
+    this.publishStatus = null
+    this.publishStatusError = ""
+    this.applyFailed = false
     this.log = ""
     this.settings = { ...defaults, ...await this.loadData("settings.json") }
     this.available = getFrontend() === "desktop" && typeof window.require === "function" && !window.siyuan.config.editor?.readOnly && !window.siyuan.isPublish
@@ -83,16 +88,93 @@ module.exports = class SworldPublisher extends Plugin {
     await api("/api/sqlite/flushTransaction", {})
   }
 
+  async readCurrentPublishedIds() {
+    const rows = await api("/api/query/sql", {
+      stmt: "select b.id, b.hpath from blocks b where b.type = 'd' and b.id in (select block_id from attributes where name = 'custom-publish' and value = 'true') limit 10000",
+    }) ?? []
+    const candidates = rows.filter(doc => !/^\/daily note\//.test(doc.hpath))
+    const verified = await Promise.all(candidates.map(async doc => {
+      const attrs = await api("/api/attr/getBlockAttrs", { id: doc.id })
+      return attrs?.["custom-publish"] === "true" ? doc.id : null
+    }))
+    return verified.filter(Boolean)
+  }
+
+  async collectSiyuanSnapshot(extraIds = []) {
+    const workspace = window.siyuan.config.system.workspaceDir
+    if (!workspace) throw new Error("无法确认当前思源工作区，停止导出")
+    const extraClause = extraIds.length ? ` or b.id in (${extraIds.map(id => `'${esc(id)}'`).join(",")})` : ""
+    const rows = await api("/api/query/sql", {
+      stmt: `select b.id, b.content as title, b.hpath, b.created, b.updated from blocks b where b.type = 'd' and (b.id in (select block_id from attributes where name = 'custom-publish' and value = 'true')${extraClause}) limit 10000`,
+    }) ?? []
+    const nonDaily = rows.filter(doc => !/^\/daily note\//.test(doc.hpath))
+    const extraSet = new Set(extraIds)
+    const attrPairs = await Promise.all(nonDaily.map(async doc => [doc.id, await api("/api/attr/getBlockAttrs", { id: doc.id }) ?? {}]))
+    const attrs = Object.fromEntries(attrPairs)
+    const docs = nonDaily.filter(doc => attrs[doc.id]?.["custom-publish"] === "true" || extraSet.has(doc.id))
+    const publishedIds = docs.filter(doc => attrs[doc.id]?.["custom-publish"] === "true").map(doc => doc.id)
+    for (const id of extraIds) {
+      if (!docs.some(doc => doc.id === id)) throw new Error(`找不到指定文档：${id}`)
+    }
+    const kdPairs = await Promise.all(docs.map(async doc => {
+      const res = await api("/api/block/getBlockKramdown", { id: doc.id })
+      if (!res || res.id !== doc.id || typeof res.kramdown !== "string") throw new Error(`读取思源块失败：${doc.id}`)
+      return [doc.id, res.kramdown]
+    }))
+    const kramdowns = Object.fromEntries(kdPairs)
+    const docIdSet = new Set(docs.map(doc => doc.id))
+    const backlinkDocs = docs.filter(doc => attrs[doc.id]?.["custom-backlinks"] === "true")
+    const backlinks = {}
+    const backlinkEntryIds = new Set()
+    await Promise.all(backlinkDocs.map(async doc => {
+      const blRows = await api("/api/query/sql", {
+        stmt: `select b.id, b.root_id, b.parent_id, b.type, b.created, p.type as parent_type, p.created as parent_created, (select a.value from attributes a where a.block_id = b.root_id and a.name like 'custom-dailynote-%' limit 1) as dailynote from blocks b left join blocks p on p.id = b.parent_id where b.root_id != '${esc(doc.id)}' and b.id in (select block_id from refs where def_block_root_id = '${esc(doc.id)}') order by b.created desc limit 10000`,
+      }) ?? []
+      backlinks[doc.id] = blRows
+      for (const row of blRows) {
+        if (docIdSet.has(row.root_id)) continue
+        const entryId = (row.parent_type === "i" || row.parent_type === "b") ? row.parent_id : row.id
+        if (entryId && kramdowns[entryId] === undefined) backlinkEntryIds.add(entryId)
+      }
+    }))
+    if (backlinkEntryIds.size) {
+      await Promise.all([...backlinkEntryIds].map(async id => {
+        const res = await api("/api/block/getBlockKramdown", { id })
+        if (!res || res.id !== id || typeof res.kramdown !== "string") throw new Error(`读取思源块失败：${id}`)
+        kramdowns[id] = res.kramdown
+      }))
+    }
+    const refIds = [...new Set(Object.values(kramdowns).flatMap(text => text.match(/\d{14}-[a-z0-9]{7}/g) ?? []))]
+    const roots = {}
+    const chunks = []
+    for (let i = 0; i < refIds.length; i += 200) chunks.push(refIds.slice(i, i + 200))
+    await Promise.all(chunks.map(async batch => {
+      const rootRows = await api("/api/query/sql", {
+        stmt: `select id, root_id from blocks where id in (${batch.map(id => `'${esc(id)}'`).join(",")}) limit 10000`,
+      }) ?? []
+      for (const row of rootRows) roots[row.id] = row.root_id
+    }))
+    return { workspace, docs, attrs, kramdowns, roots, backlinks, publishedIds }
+  }
+
   refreshButtons() {
     if (!this.dialog) return
     const publicCount = this.documents.filter(doc => doc.published).length
+    const applyReady = this.batch?.mode === "prepare" && !!this.batch.pages?.length && !!this.batch.changes?.length
+    const publishReady = !this.applyFailed && !!this.publishStatus?.canPublish
     for (const button of this.dialog.element.querySelectorAll("button[data-action]")) {
       const action = button.dataset.action
-      if (action === "apply") button.dataset.ready = String(this.batch?.mode === "prepare" && !!this.batch.pages?.length && !!this.batch.changes?.length)
-      if (action === "publish") button.dataset.ready = String(this.batch?.mode === "applied")
+      if (action === "apply") {
+        button.dataset.ready = String(applyReady)
+        button.classList?.toggle("b3-button--outline", !applyReady)
+      }
+      if (action === "publish") {
+        button.dataset.ready = String(publishReady)
+        button.classList?.toggle("b3-button--outline", !publishReady || applyReady)
+      }
       button.disabled = this.busy
-        || (action === "apply" && (this.batch?.mode !== "prepare" || !this.batch.pages?.length || !this.batch.changes?.length))
-        || (action === "publish" && this.batch?.mode !== "applied")
+        || (action === "apply" && !applyReady)
+        || (action === "publish" && !publishReady)
         || (action === "prepare" && !publicCount)
         || (action === "preview-current" && !this.currentDocument())
         || (action === "preview" && !this.selected.size)
@@ -113,7 +195,7 @@ module.exports = class SworldPublisher extends Plugin {
     this.message = message; this.messageError = error
     const output = this.dialog?.element.querySelector(".swp-notice")
     if (output) { output.textContent = message; output.dataset.error = String(error) }
-    this.dialog?.element.querySelector('[data-tab="logs"]').classList.toggle("swp-tab-error", error)
+    this.dialog?.element.querySelector('[data-tab="logs"]')?.classList.toggle("swp-tab-error", error)
   }
 
   renderCurrent() {
@@ -239,11 +321,15 @@ module.exports = class SworldPublisher extends Plugin {
           <button class="b3-button" data-action="prepare">检查待导出内容</button>
         </div>
         <div class="swp-count"></div>
-        <section class="swp-result" aria-label="检查结果">
+        <section class="swp-result" aria-label="检查与发布结果">
           <p class="swp-summary"></p><div class="swp-plan"></div>
+          <details class="swp-publish-box" data-empty="true">
+            <summary class="swp-publish-summary"></summary>
+            <ul class="swp-publish-list"></ul>
+          </details>
           <div class="swp-result-actions">
-            <button class="b3-button" data-action="apply">导出到本地</button>
-            <button class="b3-button" data-action="publish">发布上线</button>
+            <button class="b3-button b3-button--outline" data-action="apply">导出到本地</button>
+            <button class="b3-button b3-button--outline" data-action="publish">发布上线</button>
           </div>
         </section>
         </section>
@@ -310,7 +396,8 @@ module.exports = class SworldPublisher extends Plugin {
         if (action === "settings") await this.saveSettings()
         if (action === "refresh") {
           if (this.pending.size && !await this.ask("丢弃尚未保存的公开设置并刷新？")) return
-          this.pending.clear(); this.failedWrites?.clear(); this.expectedPublic?.clear(); await this.refreshDocuments()
+          this.pending.clear(); this.failedWrites?.clear(); this.expectedPublic?.clear(); this.applyFailed = false
+          await Promise.all([this.refreshDocuments(), this.refreshPublishStatus()])
         }
         if (action === "allow-visible") {
           for (const doc of this.visibleDocuments()) if (!doc.published) this.pending.set(doc.id, true)
@@ -327,8 +414,10 @@ module.exports = class SworldPublisher extends Plugin {
         if (action === "publish") await this.publish()
       })
     })
-    this.renderDocuments(); this.renderBatch()
-    this.work(() => this.refreshDocuments())
+    this.renderDocuments(); this.renderBatch(); this.renderPublishStatus()
+    this.work(async () => {
+      await Promise.all([this.refreshDocuments(), this.refreshPublishStatus()])
+    })
     this.loadProps().catch(error => this.notice(error.message, true))
   }
 
@@ -345,6 +434,27 @@ module.exports = class SworldPublisher extends Plugin {
     const rows = await api("/api/query/sql", { stmt: "select b.id, b.content as title, b.hpath, b.created, coalesce(a.value,'false') as published, coalesce(f.value,'') as featured from blocks b left join attributes a on a.block_id=b.id and a.name='custom-publish' left join attributes f on f.block_id=b.id and f.name='custom-featured' where b.type='d' order by b.updated desc limit 10000" })
     this.documents = rows.filter(doc => !/^\/daily note\//.test(doc.hpath)).map(doc => ({ ...doc, published: doc.published === "true", featured: doc.featured === "true" }))
     this.renderDocuments()
+  }
+
+  async refreshPublishStatus() {
+    if (!this.settings?.repo) {
+      this.publishStatus = null
+      this.publishStatusError = ""
+      this.renderPublishStatus()
+      return null
+    }
+    try {
+      const next = await this.launch("status", [], { needWorkspace: false }).promise
+      this.publishStatus = next
+      this.publishStatusError = ""
+      this.renderPublishStatus()
+      return next
+    } catch (error) {
+      this.publishStatus = null
+      this.publishStatusError = error.message
+      this.renderPublishStatus()
+      return null
+    }
   }
 
   renderDocuments() {
@@ -400,9 +510,10 @@ module.exports = class SworldPublisher extends Plugin {
     if (!fs.existsSync(path.join(settings.repo, "scripts/publish-desktop.mjs"))) throw new Error("目录中没有网站导出器")
     const response = await this.saveData("settings.json", settings)
     if (response?.code && response.code !== 0) throw new Error(response.msg || "设置保存失败")
-    this.settings = settings; this.batch = null
-    this.stopChild(this.server); this.previewUrl = null; this.renderBatch()
+    this.settings = settings; this.batch = null; this.publishStatus = null; this.publishStatusError = ""; this.applyFailed = false
+    this.stopChild(this.server); this.previewUrl = null; this.renderBatch(); this.renderPublishStatus()
     this.status("本地连接设置已保存"); this.notice("连接已保存")
+    await this.refreshPublishStatus()
   }
 
   async savePublic(confirm = true) {
@@ -430,18 +541,28 @@ module.exports = class SworldPublisher extends Plugin {
     }
   }
 
-  launch(mode, extra = [], stay = false) {
-    const workspace = window.siyuan.config.system.workspaceDir
-    if (!workspace) throw new Error("无法确认当前思源工作区，停止导出")
+  launch(mode, extra = [], options = {}) {
+    const { stay = false, stdin = null, deferredStdin = false, needWorkspace = true } = typeof options === "boolean" ? { stay: options } : options
     if (!this.settings.repo) throw new Error("请先填写本地连接设置")
-    const path = window.require("node:path")
-    const child = window.require("node:child_process").spawn(this.settings.node, [
-      path.join(this.settings.repo, "scripts/publish-desktop.mjs"), "--mode", mode,
-      "--workspace", workspace, "--root", this.settings.root, ...extra,
-    ], { cwd: this.settings.repo, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+    const args = [
+      window.require("node:path").join(this.settings.repo, "scripts/publish-desktop.mjs"),
+      "--mode", mode,
+    ]
+    if (needWorkspace) {
+      const workspace = window.siyuan.config.system.workspaceDir
+      if (!workspace) throw new Error("无法确认当前思源工作区，停止导出")
+      args.push("--workspace", workspace, "--root", this.settings.root)
+    }
+    if (stdin !== null || deferredStdin) args.push("--stdin")
+    args.push(...extra)
+    const usePipe = stdin !== null || deferredStdin
+    const child = window.require("node:child_process").spawn(this.settings.node, args, {
+      cwd: this.settings.repo, shell: false, windowsHide: true, stdio: [usePipe ? "pipe" : "ignore", "pipe", "pipe"],
+    })
     this.children.add(child)
     child.stdout.setEncoding("utf8")
     child.stderr.setEncoding("utf8")
+    if (stdin !== null) child.stdin.end(typeof stdin === "string" ? stdin : JSON.stringify(stdin))
     let output = "", lastResult, settled = false
     const promise = new Promise((resolve, reject) => {
       child.stdout.on("data", chunk => {
@@ -461,7 +582,7 @@ module.exports = class SworldPublisher extends Plugin {
         if (!settled) {
           settled = true
           if (code === 0 && lastResult) resolve(lastResult)
-          else reject(new Error(`操作未完成（退出码 ${code}），请查看日志；未执行上线`))
+          else reject(new Error(`操作未完成（退出码 ${code}），请查看日志`))
         }
       })
     })
@@ -471,13 +592,34 @@ module.exports = class SworldPublisher extends Plugin {
   async prepare(mode) {
     if (this.pending.size) throw new Error("请先保存公开设置，或刷新以丢弃修改")
     if (mode === "prepare" && !this.documents.some(doc => doc.published)) throw new Error("尚未设置允许公开的文章，请打开当前文章的公开开关，或在文章管理中设置")
-    await this.synchronizeSource()
     this.stopChild(this.server); this.previewUrl = null; this.batch = null; this.renderBatch()
-    this.log = ""; this.status(mode === "preview" ? "生成隔离预览，不修改网站目录……" : "检查公开列表并构建，尚未写入网站目录……")
-    this.notice(mode === "preview" ? "正在生成本机预览…" : "正在检查全部公开文章…")
-    const args = mode === "preview" ? [...this.selected].flatMap(id => ["--id", id]) : []
-    const operation = this.launch(mode, args)
-    const batch = await operation.promise
+    this.log = ""; this.status(mode === "preview" ? "生成隔离预览，不修改网站目录……" : "检查公开列表差异，尚未写入网站目录……")
+    this.notice(mode === "preview" ? "正在生成本机预览…" : "正在检查待导出内容…")
+
+    const extraArgs = mode === "preview" ? [...this.selected].flatMap(id => ["--id", id]) : []
+    // 启动 Node 转换进程和状态查询，与思源内核拉取并发重叠以压缩端到端耗时。
+    const statusTask = mode === "prepare" ? this.refreshPublishStatus() : Promise.resolve(null)
+    let operation = null
+    let batch
+    try {
+      await this.synchronizeSource()
+      if (this.collectSiyuanSnapshot) {
+        operation = this.launch(mode, extraArgs, { deferredStdin: true })
+        operation.promise.catch(() => {})
+        const snapshot = await this.collectSiyuanSnapshot(mode === "preview" ? [...this.selected] : [])
+        if (operation.child?.stdin) operation.child.stdin.end(JSON.stringify(snapshot))
+        batch = await operation.promise
+      } else {
+        operation = this.launch(mode, extraArgs)
+        batch = await operation.promise
+      }
+    } catch (error) {
+      if (operation?.child) this.stopChild(operation.child)
+      await statusTask
+      throw error
+    }
+    await statusTask
+
     if (mode === "prepare" && this.expectedPublic?.size && Array.isArray(batch.published)) {
       const actual = new Set(batch.published)
       for (const [id, expected] of this.expectedPublic) {
@@ -488,14 +630,18 @@ module.exports = class SworldPublisher extends Plugin {
       this.expectedPublic.clear()
     }
     this.batch = batch
-    const preview = this.launch("serve", ["--stage", this.batch.stage], true)
-    this.server = preview.child
-    this.previewUrl = (await preview.promise).url
-    this.renderBatch()
     if (mode === "preview") {
+      const preview = this.launch("serve", ["--stage", this.batch.stage], { stay: true })
+      this.server = preview.child
+      this.previewUrl = (await preview.promise).url
+      this.renderBatch()
       await this.openPreview()
       this.notice("已打开预览")
-    } else this.notice(this.batch.changes.length ? "检查完成" : "没有需要更新的内容")
+    } else {
+      this.applyFailed = false
+      this.renderBatch()
+      this.notice(this.batch.changes.length ? "检查完成" : "没有需要导出到本地的新变更")
+    }
   }
 
   async openPreview() {
@@ -512,20 +658,96 @@ module.exports = class SworldPublisher extends Plugin {
     if (!this.batch) {
       summary.textContent = ""
     } else if (this.batch.mode === "preview") {
-      summary.textContent = ""
+      summary.textContent = "已打开隔离预览（不会修改本地网站目录）"
+    } else if (this.batch.mode === "applied") {
+      summary.textContent = "已导出到本地 content/"
     } else {
       const pages = this.batch.changes.filter(change => change.file.endsWith(".md"))
       const count = action => pages.filter(change => change.action === action).length
-      summary.textContent = this.batch.mode === "published" ? "已发布上线"
-        : this.batch.mode === "applied" ? "已导出到本地"
-        : `新增 ${count("add")}，更新 ${count("update")}，撤回 ${count("remove")}，资源变更 ${this.batch.changes.length - pages.length}`
+      const resourceChanges = this.batch.changes.length - pages.length
+      summary.textContent = this.batch.changes.length
+        ? `待导出：新增 ${count("add")}，更新 ${count("update")}，撤回 ${count("remove")}，资源变更 ${resourceChanges}`
+        : "待导出：与思源已同步，无待导出差异"
       const list = document.createElement("ul")
       for (const change of pages) {
         const item = document.createElement("li")
-        item.textContent = `${{add:"新增",update:"更新",remove:"撤回"}[change.action]}：${change.title || change.file}`
+        item.textContent = `${actionLabels[change.action] || change.action}：${change.title || change.file}`
         list.append(item)
       }
       plan.append(list)
+    }
+    this.refreshButtons()
+  }
+
+  renderPublishStatus() {
+    if (!this.dialog) return
+    const panel = this.dialog.element
+    const box = panel.querySelector(".swp-publish-box")
+    const summary = panel.querySelector(".swp-publish-summary")
+    const list = panel.querySelector(".swp-publish-list")
+    if (!box || !summary || !list) return
+    list.replaceChildren()
+    const st = this.publishStatus
+    if (this.applyFailed) {
+      box.dataset.state = "blocked"
+      box.dataset.empty = "true"
+      box.open = false
+      summary.textContent = "待发布：上次本地导出失败，请重新检查并导出后再发布"
+      this.refreshButtons()
+      return
+    }
+    if (this.publishStatusError) {
+      box.dataset.state = "unavailable"
+      box.dataset.empty = "true"
+      box.open = false
+      summary.textContent = `待发布：无法读取 Git 状态（${this.publishStatusError}）`
+      this.refreshButtons()
+      return
+    }
+    if (!st) {
+      box.dataset.state = "loading"
+      box.dataset.empty = "true"
+      box.open = false
+      summary.textContent = this.settings?.repo ? "待发布：正在读取本地 Git 状态…" : "待发布：请先配置仓库目录"
+      this.refreshButtons()
+      return
+    }
+    box.dataset.state = st.state
+    if (st.state === "clean") {
+      box.dataset.empty = "true"
+      box.open = false
+      summary.textContent = "待发布：本地与云端已同步"
+    } else if (st.state === "blocked" || st.state === "unavailable") {
+      box.dataset.empty = "true"
+      box.open = false
+      summary.textContent = `待发布受阻：${st.message}`
+    } else {
+      const parts = []
+      if (st.worktree?.pages?.length || st.worktree?.resourceCount) {
+        parts.push(`${st.worktree.pages.length} 篇页面，${st.worktree.resourceCount} 项资源`)
+      }
+      if (st.ahead?.count) {
+        parts.push(`${st.ahead.count} 个待推送提交`)
+      }
+      summary.textContent = `待发布：${parts.join("；") || st.message}`
+      const items = []
+      for (const page of st.worktree?.pages ?? []) {
+        const suffix = page.source === "manual" ? "（仓库维护）" : ""
+        items.push(`${actionLabels[page.action] || page.action}：${page.title || page.file}${suffix}`)
+      }
+      if (st.worktree?.resourceCount && !(st.worktree?.pages?.length)) {
+        items.push(`资源文件变更 ${st.worktree.resourceCount} 项`)
+      }
+      for (const commit of st.ahead?.commits ?? []) {
+        items.push(`待推送提交 ${commit.shortSha}：${commit.subject}`)
+      }
+      box.dataset.empty = items.length ? "false" : "true"
+      if (!items.length) box.open = false
+      for (const text of items) {
+        const li = document.createElement("li")
+        li.textContent = text
+        list.append(li)
+      }
     }
     this.refreshButtons()
   }
@@ -536,18 +758,63 @@ module.exports = class SworldPublisher extends Plugin {
     if (!this.batch.pages?.length) throw new Error("公开快照为空，不能导出空站点；请设置公开文章后重新检查")
     if (!await this.ask("确认导出这次检查的内容？\n清单中撤回的文章和资源将从本地网站移除")) return
     await this.synchronizeSource()
-    await this.launch("apply", ["--stage", this.batch.stage]).promise
-    this.batch.mode = "applied"; this.renderBatch()
-    this.status("本地导出完成；尚未提交、推送或部署；线上站点没有变化")
-    this.notice("已导出到本地")
+    const published = this.readCurrentPublishedIds ? await this.readCurrentPublishedIds() : null
+    const extra = ["--stage", this.batch.stage]
+    if (this.batch.manifestHash) extra.push("--manifest-hash", this.batch.manifestHash)
+    try {
+      const res = await this.launch("apply", extra, published ? { stdin: { published } } : {}).promise
+      this.applyFailed = false
+      this.batch.mode = "applied"
+      if (res.publishStatus) this.publishStatus = res.publishStatus
+      else await this.refreshPublishStatus()
+      this.renderBatch(); this.renderPublishStatus()
+      this.status("本地导出完成；尚未提交、推送或部署；线上站点没有变化")
+      this.notice("已导出到本地")
+    } catch (error) {
+      this.applyFailed = true
+      await this.refreshPublishStatus()
+      throw error
+    }
   }
 
   async publish() {
-    if (this.batch?.mode !== "applied") throw new Error("请先导出到本地")
-    if (!await this.ask("提交 content/ 的变更并推送到 GitHub main？\n推送后网站会自动部署上线")) return
-    const { commit } = await this.launch("publish").promise
-    this.batch.mode = "published"; this.renderBatch()
-    this.status(`已提交 ${commit} 并推送到 main；Cloudflare Pages 将自动部署`)
-    this.notice("已发布上线")
+    if (this.applyFailed) throw new Error("上次本地导出未完成，请先重新检查并导出到本地")
+    await this.synchronizeSource()
+    const [latest, allowedSiyuanIds] = await Promise.all([
+      this.refreshPublishStatus(),
+      this.readCurrentPublishedIds ? this.readCurrentPublishedIds() : Promise.resolve(null),
+    ])
+    if (!latest?.canPublish) throw new Error(latest?.message || "没有可发布到云端的本地变更")
+
+    const lines = []
+    if (latest.worktree?.files?.length) {
+      lines.push(`将提交并推送本地 content/ 变更（${latest.worktree.pages.length} 篇页面，${latest.worktree.resourceCount} 项资源）到 origin/main。`)
+    }
+    if (latest.ahead?.count) {
+      lines.push(`包含 ${latest.ahead.count} 个本地已提交、待推送的内容提交。`)
+    }
+    const manualCount = (latest.worktree?.pages ?? []).filter(page => page.source === "manual").length
+    if (manualCount) lines.push(`本次发布包含 ${manualCount} 个仓库维护页面。`)
+    if (this.batch?.mode === "prepare" && this.batch.changes?.length) {
+      const pendingPages = this.batch.changes.filter(change => change.file.endsWith(".md")).length
+      lines.push(`注意：当前思源还有 ${pendingPages || this.batch.changes.length} 项未导出改动，本次只发布本地已有内容。`)
+    }
+    lines.push("推送后 Cloudflare Pages 将自动部署上线。")
+    if (!await this.ask(lines.join("\n"))) return
+
+    try {
+      const res = await this.launch(
+        "publish",
+        latest.fingerprint ? ["--fingerprint", latest.fingerprint] : [],
+        { needWorkspace: false, stdin: allowedSiyuanIds ? { allowedSiyuanIds } : {} },
+      ).promise
+      this.publishStatus = res.status || await this.refreshPublishStatus()
+      this.renderPublishStatus()
+      this.status(`已推送 ${res.commit} 到 origin/main；Cloudflare Pages 将自动部署`)
+      this.notice(`已推送（${res.commit}），等待网站部署`)
+    } catch (error) {
+      await this.refreshPublishStatus()
+      throw error
+    }
   }
 }
