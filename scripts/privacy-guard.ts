@@ -328,7 +328,10 @@ async function inspectTextFile(filePath: string, absolutePath: string, config: G
 
 async function inspectImageFile(filePath: string, absolutePath: string): Promise<Issue[]> {
   try {
-    const location = await readGpsMetadata(absolutePath)
+    // Pass a Buffer to exifr instead of a path string: exifr@7.1.3 calls
+    // FileHandle.stat(pathString), which throws ERR_INVALID_ARG_TYPE on Node 26+.
+    const buffer = await readFile(absolutePath)
+    const location = await readGpsMetadata(buffer)
     if (location && Number.isFinite(location.latitude) && Number.isFinite(location.longitude)) {
       return [{
         kind: 'image-gps-metadata',
