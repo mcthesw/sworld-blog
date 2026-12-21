@@ -7,8 +7,4 @@ source: "siyuan"
 siyuan-id: "20260817182614-bfb83we"
 ---
 
-### 2026-08-17
 
-`AvaloniaCommunity/Avalonia.Markup.Declarative` 的 `Declarative.Avalonia.AgentTools`
-
-`wieslawsoltes/CDP` — Avalonia UI Chrome DevTools Protocol Support
